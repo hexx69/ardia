@@ -1,4 +1,5 @@
 export type ProviderId = "claude" | "codex" | "gemini" | "opencode";
+export type AgentMode = "agent" | "chat";
 
 export interface ProviderSpec {
   id: ProviderId;
@@ -13,6 +14,12 @@ export interface TabContext {
   favicon: string | null;
 }
 
+export interface ActivityStep {
+  id: string;
+  label: string;
+  done: boolean;
+}
+
 export interface ChatMessage {
   id: string;
   role: "user" | "assistant";
@@ -20,6 +27,9 @@ export interface ChatMessage {
   provider?: ProviderId;
   tabTitle?: string;
   tabUrl?: string;
+  steps?: ActivityStep[];
+  startedAt?: number;
+  finishedAt?: number;
   error?: boolean;
   streaming?: boolean;
   createdAt: number;
@@ -28,6 +38,7 @@ export interface ChatMessage {
 export interface PanelState {
   dockOpen: boolean;
   provider: ProviderId;
+  mode: AgentMode;
   available: ProviderId[];
   detecting: boolean;
   activeTab: TabContext | null;

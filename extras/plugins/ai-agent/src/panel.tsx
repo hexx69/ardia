@@ -15,6 +15,7 @@ import {
   sendMessage,
   stopGeneration,
   subscribe,
+  toggleAgentMode,
   toggleTabContext,
 } from "./store.ts";
 import { PROVIDERS, QUICK_PROMPTS, type ChatMessage, type ProviderId } from "./types.ts";
@@ -50,13 +51,23 @@ function renderMessage(message: ChatMessage, copiedId: string | null) {
   }
 
   const isCopied = copiedId === message.id;
+  const steps = message.steps ?? [];
+  const elapsedSeconds =
+    message.startedAt && message.finishedAt
+      ? Math.max(1, Math.round((message.finishedAt - message.startedAt) / 1000))
+      : null;
+
   return (
     <div key={message.id} class="flex flex-col gap-1.5 w-full">
       <div class="flex items-center justify-between gap-2">
         <div class="flex items-center gap-1.5 text-[11px] text-muted">
           <Icon name="sparkles" size={12} color="accent" />
           <div>{message.provider ? providerLabel(message.provider) : "AI"}</div>
-          {message.streaming ? <div>· streaming…</div> : null}
+          {message.streaming ? (
+            <div>· working…</div>
+          ) : elapsedSeconds ? (
+            <div>· {elapsedSeconds}s</div>
+          ) : null}
         </div>
         {message.content && !message.streaming ? (
           <div
@@ -70,6 +81,20 @@ function renderMessage(message: ChatMessage, copiedId: string | null) {
           </div>
         ) : null}
       </div>
+      {steps.length > 0 ? (
+        <div class="flex flex-col gap-1 pl-2 border-l border-border">
+          {steps.map((step) => (
+            <div key={step.id} class="flex items-center gap-1.5 text-[11px] text-muted">
+              <Icon
+                name={step.done ? "checkmark.circle" : "circle.dotted"}
+                size={11}
+                color={step.done ? "muted" : "accent"}
+              />
+              <div>{step.label}</div>
+            </div>
+          ))}
+        </div>
+      ) : null}
       {message.error ? (
         <div class="px-3 py-2 rounded-lg bg-surface-hover text-[12px] text-foreground border border-border">
           {message.content}
@@ -198,8 +223,8 @@ export default function AiAgentPanel(_props: Record<string, unknown>, cx: any) {
         <div class="relative rounded-2xl overflow-hidden border border-border">
           <LiquidGlass radius={16} tint={0.65} class="absolute inset-0" />
           <div class="relative flex flex-col gap-2 p-2">
-            {tabLabel ? (
-              <div class="flex items-center justify-between gap-2 px-1">
+            <div class="flex items-center justify-between gap-2 px-1">
+              {tabLabel ? (
                 <div
                   class={
                     state.includeTabContext
@@ -223,8 +248,25 @@ export default function AiAgentPanel(_props: Record<string, unknown>, cx: any) {
                     {state.includeTabContext ? "· on" : "· off"}
                   </div>
                 </div>
+              ) : (
+                <div />
+              )}
+              <div
+                class={
+                  state.mode === "agent"
+                    ? "flex items-center gap-1 px-2 py-0.5 rounded-full bg-surface-hover text-[11px] text-foreground cursor-pointer"
+                    : "flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] text-muted hover:bg-surface-hover cursor-pointer"
+                }
+                onClick={() => toggleAgentMode()}
+              >
+                <Icon
+                  name={state.mode === "agent" ? "globe" : "bubble.left"}
+                  size={11}
+                  color={state.mode === "agent" ? "accent" : "muted"}
+                />
+                <div>{state.mode === "agent" ? "Agent" : "Chat"}</div>
               </div>
-            ) : null}
+            </div>
 
             <div class="flex items-center gap-1.5">
               <div class="flex-1 min-w-0">

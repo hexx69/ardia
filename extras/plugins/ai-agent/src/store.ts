@@ -10,6 +10,7 @@ import {
 } from "./providers.ts";
 import {
   PROVIDERS,
+  type AgentMode,
   type ChatMessage,
   type PanelState,
   type ProviderId,
@@ -32,6 +33,7 @@ let copyResetTimer: number | null = null;
 let state: PanelState = {
   dockOpen: false,
   provider: "claude",
+  mode: "agent",
   available: PROVIDERS.map((p) => p.id),
   detecting: true,
   activeTab: null,
@@ -95,6 +97,7 @@ async function persistPrefs(): Promise<void> {
   try {
     await storage.set(STORAGE_PREFS_KEY, {
       provider: state.provider,
+      mode: state.mode,
       includeTabContext: state.includeTabContext,
       dockOpen: state.dockOpen,
       sessions: state.sessions,
@@ -145,6 +148,12 @@ export async function toggleDock(): Promise<void> {
 export function selectProvider(provider: ProviderId): void {
   if (state.provider === provider) return;
   updateState({ provider });
+  void persistPrefs();
+}
+
+export function toggleAgentMode(): void {
+  const next: AgentMode = state.mode === "agent" ? "chat" : "agent";
+  updateState({ mode: next });
   void persistPrefs();
 }
 
@@ -216,13 +225,16 @@ export async function sendMessage(rawText: string): Promise<void> {
     createdAt: Date.now(),
   };
   const assistantId = nextId("a");
+  const startedAt = Date.now();
   const assistantMessage: ChatMessage = {
     id: assistantId,
     role: "assistant",
     content: "",
     provider,
+    steps: [],
+    startedAt,
     streaming: true,
-    createdAt: Date.now(),
+    createdAt: startedAt,
   };
 
   updateState({
@@ -232,7 +244,8 @@ export async function sendMessage(rawText: string): Promise<void> {
     scrollNonce: state.scrollNonce + 1,
   });
 
-  const prompt = await buildPromptWithTabContext(text, tab, includeTab);
+  const mode = state.mode;
+  const prompt = await buildPromptWithTabContext(text, tab, includeTab, mode);
   const existingSession = state.sessions[provider];
 
   const patchAssistant = (updater: (msg: ChatMessage) => ChatMessage) => {
@@ -240,12 +253,23 @@ export async function sendMessage(rawText: string): Promise<void> {
     updateState({ messages, scrollNonce: state.scrollNonce + 1 });
   };
 
-  activeRun = await runAgentPrompt(provider, prompt, existingSession, {
+  activeRun = await runAgentPrompt(provider, prompt, mode, existingSession, {
     onDelta: (chunk) => {
       patchAssistant((msg) => ({ ...msg, content: msg.content + chunk }));
     },
     onReplace: (fullText) => {
       patchAssistant((msg) => ({ ...msg, content: fullText }));
+    },
+    onStep: (label) => {
+      patchAssistant((msg) => {
+        const existing = msg.steps ?? [];
+        if (existing.length > 0 && existing[existing.length - 1].label === label) {
+          return msg;
+        }
+        const marked = existing.map((step) => ({ ...step, done: true }));
+        const nextStep = { id: nextId("s"), label, done: false };
+        return { ...msg, steps: [...marked, nextStep].slice(-12) };
+      });
     },
     onSession: (sessionId) => {
       if (state.sessions[provider] !== sessionId) {
@@ -258,12 +282,16 @@ export async function sendMessage(rawText: string): Promise<void> {
     },
     onDone: (error) => {
       activeRun = null;
+      const finishedAt = Date.now();
       const messages = state.messages.map((msg) => {
         if (msg.id !== assistantId) return msg;
+        const doneSteps = (msg.steps ?? []).map((step) => ({ ...step, done: true }));
         if (error) {
           return {
             ...msg,
             content: msg.content ? `${msg.content}\n\n${error}` : error,
+            steps: doneSteps,
+            finishedAt,
             error: true,
             streaming: false,
           };
@@ -271,6 +299,8 @@ export async function sendMessage(rawText: string): Promise<void> {
         return {
           ...msg,
           content: msg.content || "(No response returned)",
+          steps: doneSteps,
+          finishedAt,
           streaming: false,
         };
       });
@@ -313,6 +343,9 @@ export async function initStore(): Promise<void> {
         savedProvider === "opencode"
       ) {
         state = { ...state, provider: savedProvider };
+      }
+      if (savedPrefs.mode === "agent" || savedPrefs.mode === "chat") {
+        state = { ...state, mode: savedPrefs.mode };
       }
       if (typeof savedPrefs.includeTabContext === "boolean") {
         state = { ...state, includeTabContext: savedPrefs.includeTabContext };

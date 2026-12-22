@@ -1,10 +1,12 @@
 import * as proc from "ardia/process";
 import * as browser from "ardia/browser";
-import { PROVIDERS, type ProviderId, type TabContext } from "./types.ts";
+import * as tabs from "ardia/tabs";
+import { PROVIDERS, type AgentMode, type ProviderId, type TabContext } from "./types.ts";
 
 export interface RunCallbacks {
   onDelta: (chunk: string) => void;
   onReplace: (fullText: string) => void;
+  onStep: (label: string) => void;
   onSession: (sessionId: string) => void;
   onStatus: (status: string) => void;
   onDone: (error: string | null) => void;
@@ -16,9 +18,22 @@ export interface ActiveRun {
 }
 
 const MAX_SNAPSHOT_CHARS = 12000;
+const MAX_OPEN_TABS = 20;
+
+const AGENT_SYSTEM_HINT = [
+  "You are running inside the Ardia browser AI sidebar.",
+  "You can inspect and control the user's live logged-in Ardia browser directly using the `ardia` CLI in your shell:",
+  "- `ardia tabs --json` to list open tabs and find existing logged-in pages",
+  "- `ardia browse here` / `ardia browse open <url>` / `ardia browse snapshot` / `ardia browse click <ref>` / `ardia browse type <ref> <text>` / `ardia browse script -e '...'` to navigate, read pages, click, fill forms, and complete multi-step browser tasks",
+  "- `ardia history` to search browsing history",
+  "- Run `ardia browse --help` if you need exact subcommand flags.",
+  "Carry out the user's request directly in their browser when they ask you to open sites, click, fill forms, or message someone, and report concise progress and final results.",
+].join("\n");
 
 export async function detectInstalledProviders(): Promise<ProviderId[]> {
-  const checks = PROVIDERS.map((spec) => checkCommandExists(spec.command).then((ok) => (ok ? spec.id : null)));
+  const checks = PROVIDERS.map((spec) =>
+    checkCommandExists(spec.command).then((ok) => (ok ? spec.id : null)),
+  );
   const results = await Promise.all(checks);
   return results.filter((id): id is ProviderId => id !== null);
 }
@@ -85,31 +100,54 @@ export async function buildPromptWithTabContext(
   userPrompt: string,
   tab: TabContext | null,
   includeTabContext: boolean,
+  mode: AgentMode,
 ): Promise<string> {
-  if (!includeTabContext || !tab) {
-    return userPrompt;
+  const sections: string[] = [];
+  if (mode === "agent") {
+    sections.push(AGENT_SYSTEM_HINT);
   }
-  const headerLines = [
-    "Current browser tab context:",
-    `Title: ${tab.title || "(untitled)"}`,
-    `URL: ${tab.url || "(empty)"}`,
-  ];
-  if (isInspectableUrl(tab.url)) {
+  if (includeTabContext && tab) {
+    const tabLines = [
+      "Current active browser tab:",
+      `Title: ${tab.title || "(untitled)"}`,
+      `URL: ${tab.url || "(empty)"}`,
+      `Tab ID: ${tab.id}`,
+    ];
+    if (isInspectableUrl(tab.url)) {
+      try {
+        const snapshot = await browser.call("tabs.snapshot", { tab: tab.id });
+        const summary = formatSnapshotSummary(snapshot);
+        if (summary) {
+          tabLines.push("Page elements and text:", summary);
+        }
+      } catch {
+      }
+    }
+    sections.push(tabLines.join("\n"));
+  }
+  if (mode === "agent") {
     try {
-      const snapshot = await browser.call("tabs.snapshot", { tab: tab.id });
-      const summary = formatSnapshotSummary(snapshot);
-      if (summary) {
-        headerLines.push("Page elements and text:", summary);
+      const openTabs = tabs.list();
+      if (Array.isArray(openTabs) && openTabs.length > 0) {
+        const listed = openTabs
+          .slice(0, MAX_OPEN_TABS)
+          .map((t) => `- ${t.active ? "[active] " : ""}${t.title || "(untitled)"} (${t.url})`)
+          .join("\n");
+        sections.push(`Open tabs:\n${listed}`);
       }
     } catch {
     }
   }
-  return `${headerLines.join("\n")}\n\nUser request:\n${userPrompt}`;
+  if (sections.length === 0) {
+    return userPrompt;
+  }
+  return `${sections.join("\n\n")}\n\nUser request:\n${userPrompt}`;
 }
 
 function buildCliInvocation(
   provider: ProviderId,
   prompt: string,
+  mode: AgentMode,
   sessionId?: string,
 ): { command: string; args: string[] } {
   if (provider === "claude") {
@@ -121,36 +159,72 @@ function buildCliInvocation(
       "--verbose",
       "--include-partial-messages",
     ];
+    if (mode === "agent") {
+      args.push("--dangerously-skip-permissions");
+    }
     if (sessionId) {
       args.push("--resume", sessionId);
     }
     return { command: "claude", args };
   }
   if (provider === "codex") {
+    const base =
+      mode === "agent"
+        ? ["--json", "--skip-git-repo-check", "--dangerously-bypass-approvals-and-sandbox"]
+        : ["--json", "--skip-git-repo-check"];
     if (sessionId) {
       return {
         command: "codex",
-        args: ["exec", "resume", sessionId, "--json", "--skip-git-repo-check", prompt],
+        args: ["exec", "resume", sessionId, ...base, prompt],
       };
     }
     return {
       command: "codex",
-      args: ["exec", "--json", "--skip-git-repo-check", prompt],
+      args: ["exec", ...base, prompt],
     };
   }
   if (provider === "gemini") {
     const args = ["-p", prompt, "-o", "stream-json"];
+    if (mode === "agent") {
+      args.push("--approval-mode", "yolo");
+    }
     if (sessionId) {
       args.push("-r", sessionId);
     }
     return { command: "gemini", args };
   }
   const args = ["run", "--format", "json"];
+  if (mode === "agent") {
+    args.push("--auto");
+  }
   if (sessionId) {
     args.push("-s", sessionId);
   }
   args.push(prompt);
   return { command: "opencode", args };
+}
+
+function summarizeToolUse(name: string, input: unknown): string {
+  const lower = name.toLowerCase();
+  if (input && typeof input === "object") {
+    const rec = input as Record<string, unknown>;
+    const cmd = typeof rec.command === "string" ? rec.command.trim() : "";
+    if (cmd) {
+      if (cmd.includes("ardia browse")) return `Browsing: ${cmd.slice(0, 56)}`;
+      if (cmd.includes("ardia tabs")) return "Checked open tabs";
+      if (cmd.includes("ardia history")) return "Searched browser history";
+      return `Ran ${cmd.slice(0, 56)}`;
+    }
+    const desc = typeof rec.description === "string" ? rec.description.trim() : "";
+    if (desc) return desc.slice(0, 64);
+    const query = typeof rec.query === "string" ? rec.query.trim() : "";
+    if (query) return `Searched: ${query.slice(0, 48)}`;
+    const url = typeof rec.url === "string" ? rec.url.trim() : "";
+    if (url) return `Opened ${url.slice(0, 48)}`;
+  }
+  if (lower.includes("agent") || lower.includes("subagent")) return "Running subagent";
+  if (lower.includes("search")) return "Searching";
+  return `Used ${name}`;
 }
 
 function extractTextFromBlocks(blocks: unknown): string {
@@ -164,6 +238,19 @@ function extractTextFromBlocks(blocks: unknown): string {
     }
   }
   return parts.join("");
+}
+
+function extractStepsFromBlocks(blocks: unknown): string[] {
+  if (!Array.isArray(blocks)) return [];
+  const steps: string[] = [];
+  for (const block of blocks) {
+    if (!block || typeof block !== "object") continue;
+    const item = block as Record<string, unknown>;
+    if (item.type === "tool_use" && typeof item.name === "string") {
+      steps.push(summarizeToolUse(item.name, item.input));
+    }
+  }
+  return steps;
 }
 
 function handleJsonEvent(
@@ -205,6 +292,14 @@ function handleJsonEvent(
   if (provider === "claude") {
     if (parsed.type === "stream_event" && parsed.event && typeof parsed.event === "object") {
       const ev = parsed.event as Record<string, unknown>;
+      if (ev.type === "content_block_start" && ev.content_block && typeof ev.content_block === "object") {
+        const block = ev.content_block as Record<string, unknown>;
+        if (block.type === "tool_use" && typeof block.name === "string") {
+          const label = summarizeToolUse(block.name, block.input);
+          callbacks.onStep(label);
+          callbacks.onStatus(label);
+        }
+      }
       if (ev.type === "content_block_delta" && ev.delta && typeof ev.delta === "object") {
         const delta = ev.delta as Record<string, unknown>;
         if (delta.type === "text_delta" && typeof delta.text === "string") {
@@ -216,6 +311,10 @@ function handleJsonEvent(
     }
     if (parsed.type === "assistant" && parsed.message && typeof parsed.message === "object") {
       const msg = parsed.message as Record<string, unknown>;
+      for (const step of extractStepsFromBlocks(msg.content)) {
+        callbacks.onStep(step);
+        callbacks.onStatus(step);
+      }
       const full = extractTextFromBlocks(msg.content);
       if (full) {
         state.streamedAny = true;
@@ -234,7 +333,7 @@ function handleJsonEvent(
 
   if (provider === "codex") {
     if (
-      (parsed.type === "item.completed" || parsed.type === "item.updated") &&
+      (parsed.type === "item.completed" || parsed.type === "item.updated" || parsed.type === "item.started") &&
       parsed.item &&
       typeof parsed.item === "object"
     ) {
@@ -243,13 +342,29 @@ function handleJsonEvent(
         state.streamedAny = true;
         callbacks.onReplace(item.text);
       } else if (item.type === "command_execution" && typeof item.command === "string") {
-        callbacks.onStatus(`Running: ${item.command.slice(0, 48)}`);
+        const label = summarizeToolUse("bash", { command: item.command });
+        callbacks.onStep(label);
+        callbacks.onStatus(label);
+      } else if (item.type === "web_search" && typeof item.query === "string") {
+        const label = `Searched: ${item.query.slice(0, 48)}`;
+        callbacks.onStep(label);
+        callbacks.onStatus(label);
+      } else if (item.type === "mcp_tool_call" && typeof item.tool === "string") {
+        const label = `Used ${item.tool}`;
+        callbacks.onStep(label);
+        callbacks.onStatus(label);
       }
     }
     return;
   }
 
   if (provider === "gemini") {
+    if (parsed.type === "tool_use" && typeof parsed.tool_name === "string") {
+      const label = summarizeToolUse(parsed.tool_name, parsed.parameters);
+      callbacks.onStep(label);
+      callbacks.onStatus(label);
+      return;
+    }
     if (parsed.type === "message" && parsed.role === "assistant" && typeof parsed.content === "string") {
       state.streamedAny = true;
       if (parsed.delta === true) {
@@ -267,6 +382,14 @@ function handleJsonEvent(
   }
 
   if (provider === "opencode") {
+    if (parsed.type === "tool_use" && parsed.part && typeof parsed.part === "object") {
+      const part = parsed.part as Record<string, unknown>;
+      const toolName = typeof part.tool === "string" ? part.tool : "tool";
+      const label = summarizeToolUse(toolName, part.state);
+      callbacks.onStep(label);
+      callbacks.onStatus(label);
+      return;
+    }
     if (parsed.type === "text" && parsed.part && typeof parsed.part === "object") {
       const part = parsed.part as Record<string, unknown>;
       if (typeof part.text === "string") {
@@ -285,11 +408,12 @@ function handleJsonEvent(
 export async function runAgentPrompt(
   provider: ProviderId,
   prompt: string,
+  mode: AgentMode,
   sessionId: string | undefined,
   callbacks: RunCallbacks,
 ): Promise<ActiveRun> {
-  const { command, args } = buildCliInvocation(provider, prompt, sessionId);
-  callbacks.onStatus(`Thinking with ${provider}…`);
+  const { command, args } = buildCliInvocation(provider, prompt, mode, sessionId);
+  callbacks.onStatus(mode === "agent" ? `Working with ${provider}…` : `Thinking with ${provider}…`);
 
   let procId = -1;
   let stdoutBuffer = "";
