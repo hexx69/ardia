@@ -1,26 +1,31 @@
 import * as chrome from "ardia/chrome";
 import * as clipboard from "ardia/clipboard";
+import * as fs from "ardia/fs";
 import * as storage from "ardia/storage";
 import * as tabs from "ardia/tabs";
 import {
   buildPromptWithTabContext,
   detectInstalledProviders,
+  fetchOpenCodeModels,
   runAgentPrompt,
   type ActiveRun,
 } from "./providers.ts";
 import {
   PROVIDERS,
+  defaultModelsMap,
   type AgentMode,
   type ChatMessage,
   type PanelState,
   type ProviderId,
   type TabContext,
+  type TaskThread,
 } from "./types.ts";
 
 const DOCK_ID = "ai-agent.chat";
-const STORAGE_MESSAGES_KEY = "messages.v1";
-const STORAGE_PREFS_KEY = "prefs.v1";
-const MAX_SAVED_MESSAGES = 60;
+const STORAGE_TASKS_KEY = "tasks.v2";
+const STORAGE_PREFS_KEY = "prefs.v2";
+const MAX_SAVED_TASKS = 25;
+const MAX_MESSAGES_PER_TASK = 60;
 
 type Listener = () => void;
 
@@ -30,14 +35,38 @@ let activeRun: ActiveRun | null = null;
 let initialized = false;
 let copyResetTimer: number | null = null;
 
+function nextId(prefix: string): string {
+  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function createEmptyTask(): TaskThread {
+  return {
+    id: nextId("task"),
+    title: "New task",
+    messages: [],
+    sessions: {},
+    updatedAt: Date.now(),
+  };
+}
+
+const initialTask = createEmptyTask();
+
 let state: PanelState = {
   dockOpen: false,
   provider: "claude",
+  model: "",
+  modelsByProvider: defaultModelsMap(),
   mode: "agent",
   available: PROVIDERS.map((p) => p.id),
   detecting: true,
   activeTab: null,
-  includeTabContext: true,
+  openTabs: [],
+  attachedTabIds: [],
+  autoAttachActiveTab: true,
+  projectDir: null,
+  recentProjects: [],
+  tasks: [initialTask],
+  activeTaskId: initialTask.id,
   messages: [],
   sessions: {},
   running: false,
@@ -83,12 +112,93 @@ function toTabContext(tab: unknown): TabContext | null {
   };
 }
 
-async function persistMessages(): Promise<void> {
+function refreshTabsSnapshot(): void {
   try {
-    const trimmed = state.messages
-      .slice(-MAX_SAVED_MESSAGES)
-      .map((msg) => ({ ...msg, streaming: false }));
-    await storage.set(STORAGE_MESSAGES_KEY, trimmed);
+    const active = toTabContext(tabs.active());
+    const listed = tabs.list();
+    const openTabs = Array.isArray(listed)
+      ? listed.map(toTabContext).filter((t): t is TabContext => t !== null)
+      : [];
+    const validIds = new Set(openTabs.map((t) => t.id));
+    const keptAttached = state.attachedTabIds.filter((id) => validIds.has(id));
+    updateState({
+      activeTab: active,
+      openTabs,
+      attachedTabIds: keptAttached,
+    });
+  } catch {
+  }
+}
+
+export function getEffectiveAttachedTabs(): TabContext[] {
+  const byId = new Map(state.openTabs.map((t) => [t.id, t]));
+  const result: TabContext[] = [];
+  const seen = new Set<string>();
+  if (state.autoAttachActiveTab && state.activeTab) {
+    result.push(state.activeTab);
+    seen.add(state.activeTab.id);
+  }
+  for (const id of state.attachedTabIds) {
+    if (seen.has(id)) continue;
+    const found = byId.get(id);
+    if (found) {
+      result.push(found);
+      seen.add(id);
+    }
+  }
+  return result;
+}
+
+export function getCurrentModelLabel(): string {
+  const providerSpec = PROVIDERS.find((p) => p.id === state.provider);
+  const models = state.modelsByProvider[state.provider] ?? [];
+  const found = models.find((m) => m.id === state.model);
+  if (found && found.id) {
+    return found.label;
+  }
+  return providerSpec ? providerSpec.label : state.provider;
+}
+
+function syncActiveTaskInList(
+  messages: ChatMessage[],
+  sessions: Partial<Record<ProviderId, string>>,
+): TaskThread[] {
+  const firstUser = messages.find((m) => m.role === "user");
+  const title = firstUser
+    ? firstUser.content.trim().slice(0, 42) || "New task"
+    : "New task";
+  let found = false;
+  const updated = state.tasks.map((task) => {
+    if (task.id !== state.activeTaskId) return task;
+    found = true;
+    return {
+      ...task,
+      title,
+      messages: messages.slice(-MAX_MESSAGES_PER_TASK).map((m) => ({ ...m, streaming: false })),
+      sessions,
+      updatedAt: Date.now(),
+    };
+  });
+  if (!found) {
+    updated.unshift({
+      id: state.activeTaskId,
+      title,
+      messages: messages.slice(-MAX_MESSAGES_PER_TASK).map((m) => ({ ...m, streaming: false })),
+      sessions,
+      updatedAt: Date.now(),
+    });
+  }
+  return updated.slice(0, MAX_SAVED_TASKS);
+}
+
+async function persistTasks(): Promise<void> {
+  try {
+    const tasks = syncActiveTaskInList(state.messages, state.sessions);
+    state = { ...state, tasks };
+    await storage.set(STORAGE_TASKS_KEY, {
+      activeTaskId: state.activeTaskId,
+      tasks,
+    });
   } catch {
   }
 }
@@ -97,10 +207,12 @@ async function persistPrefs(): Promise<void> {
   try {
     await storage.set(STORAGE_PREFS_KEY, {
       provider: state.provider,
+      model: state.model,
       mode: state.mode,
-      includeTabContext: state.includeTabContext,
+      autoAttachActiveTab: state.autoAttachActiveTab,
       dockOpen: state.dockOpen,
-      sessions: state.sessions,
+      projectDir: state.projectDir,
+      recentProjects: state.recentProjects,
     });
   } catch {
   }
@@ -145,9 +257,8 @@ export async function toggleDock(): Promise<void> {
   }
 }
 
-export function selectProvider(provider: ProviderId): void {
-  if (state.provider === provider) return;
-  updateState({ provider });
+export function selectProviderModel(provider: ProviderId, model: string): void {
+  updateState({ provider, model });
   void persistPrefs();
 }
 
@@ -157,20 +268,90 @@ export function toggleAgentMode(): void {
   void persistPrefs();
 }
 
-export function toggleTabContext(): void {
-  updateState({ includeTabContext: !state.includeTabContext });
+export function attachTab(tabId: string): void {
+  if (state.activeTab && state.activeTab.id === tabId) {
+    if (!state.autoAttachActiveTab) {
+      updateState({ autoAttachActiveTab: true });
+      void persistPrefs();
+    }
+    return;
+  }
+  if (state.attachedTabIds.includes(tabId)) return;
+  updateState({ attachedTabIds: [...state.attachedTabIds, tabId] });
+}
+
+export function detachTab(tabId: string): void {
+  if (state.activeTab && state.activeTab.id === tabId && state.autoAttachActiveTab) {
+    updateState({
+      autoAttachActiveTab: false,
+      attachedTabIds: state.attachedTabIds.filter((id) => id !== tabId),
+    });
+    void persistPrefs();
+    return;
+  }
+  updateState({
+    attachedTabIds: state.attachedTabIds.filter((id) => id !== tabId),
+  });
+}
+
+export function setProjectDir(dir: string | null): void {
+  const nextRecent = dir
+    ? [dir, ...state.recentProjects.filter((p) => p !== dir)].slice(0, 8)
+    : state.recentProjects;
+  updateState({ projectDir: dir, recentProjects: nextRecent });
   void persistPrefs();
+}
+
+export async function pickProjectFolder(): Promise<void> {
+  try {
+    const picked = await fs.pickFile({ title: "Choose project file or folder" });
+    if (Array.isArray(picked) && picked.length > 0 && typeof picked[0] === "string") {
+      const selected = picked[0];
+      const info = await fs.stat(selected).catch(() => null);
+      const dir =
+        info && typeof info === "object" && (info as Record<string, unknown>).isDir
+          ? selected
+          : selected.includes("/")
+            ? selected.slice(0, selected.lastIndexOf("/")) || "/"
+            : selected;
+      setProjectDir(dir);
+    }
+  } catch {
+  }
 }
 
 export async function newChat(): Promise<void> {
   await stopGeneration();
+  const savedTasks = syncActiveTaskInList(state.messages, state.sessions).filter(
+    (t) => t.messages.length > 0,
+  );
+  const fresh = createEmptyTask();
   updateState({
+    tasks: [fresh, ...savedTasks].slice(0, MAX_SAVED_TASKS),
+    activeTaskId: fresh.id,
     messages: [],
     sessions: {},
     status: "",
     scrollNonce: state.scrollNonce + 1,
   });
-  await Promise.all([persistMessages(), persistPrefs()]);
+  await persistTasks();
+}
+
+export async function switchTask(taskId: string): Promise<void> {
+  if (taskId === state.activeTaskId) return;
+  await stopGeneration();
+  const synced = syncActiveTaskInList(state.messages, state.sessions);
+  const target = synced.find((t) => t.id === taskId);
+  if (!target) return;
+  updateState({
+    tasks: synced,
+    activeTaskId: target.id,
+    messages: target.messages,
+    sessions: target.sessions,
+    status: "",
+    scrollNonce: state.scrollNonce + 1,
+  });
+  await persistTasks();
 }
 
 export async function stopGeneration(): Promise<void> {
@@ -181,10 +362,10 @@ export async function stopGeneration(): Promise<void> {
   }
   if (state.running) {
     const messages = state.messages.map((msg) =>
-      msg.streaming ? { ...msg, streaming: false } : msg,
+      msg.streaming ? { ...msg, streaming: false, finishedAt: Date.now() } : msg,
     );
     updateState({ running: false, status: "", messages });
-    void persistMessages();
+    void persistTasks();
   }
 }
 
@@ -205,23 +386,22 @@ export async function copyMessage(id: string, text: string): Promise<void> {
   }
 }
 
-function nextId(prefix: string): string {
-  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-}
-
 export async function sendMessage(rawText: string): Promise<void> {
   const text = rawText.trim();
   if (!text || state.running) return;
 
   const provider = state.provider;
-  const tab = state.activeTab;
-  const includeTab = state.includeTabContext;
+  const model = state.model;
+  const modelLabel = getCurrentModelLabel();
+  const attachedTabs = getEffectiveAttachedTabs();
+  const mode = state.mode;
+  const cwd = state.projectDir;
+
   const userMessage: ChatMessage = {
     id: nextId("u"),
     role: "user",
     content: text,
-    tabTitle: includeTab && tab ? tab.title || tab.url : undefined,
-    tabUrl: includeTab && tab ? tab.url : undefined,
+    attachedTabs: attachedTabs.map((t) => ({ title: t.title || t.url, url: t.url })),
     createdAt: Date.now(),
   };
   const assistantId = nextId("a");
@@ -231,21 +411,23 @@ export async function sendMessage(rawText: string): Promise<void> {
     role: "assistant",
     content: "",
     provider,
+    modelLabel,
     steps: [],
     startedAt,
     streaming: true,
     createdAt: startedAt,
   };
 
+  const nextMessages = [...state.messages, userMessage, assistantMessage];
   updateState({
-    messages: [...state.messages, userMessage, assistantMessage],
+    messages: nextMessages,
+    tasks: syncActiveTaskInList(nextMessages, state.sessions),
     running: true,
-    status: includeTab && tab ? "Reading tab context…" : `Connecting to ${provider}…`,
+    status: attachedTabs.length > 0 ? "Reading tab context…" : `Connecting to ${modelLabel}…`,
     scrollNonce: state.scrollNonce + 1,
   });
 
-  const mode = state.mode;
-  const prompt = await buildPromptWithTabContext(text, tab, includeTab, mode);
+  const prompt = await buildPromptWithTabContext(text, attachedTabs, mode);
   const existingSession = state.sessions[provider];
 
   const patchAssistant = (updater: (msg: ChatMessage) => ChatMessage) => {
@@ -253,7 +435,7 @@ export async function sendMessage(rawText: string): Promise<void> {
     updateState({ messages, scrollNonce: state.scrollNonce + 1 });
   };
 
-  activeRun = await runAgentPrompt(provider, prompt, mode, existingSession, {
+  activeRun = await runAgentPrompt(provider, model, prompt, mode, cwd, existingSession, {
     onDelta: (chunk) => {
       patchAssistant((msg) => ({ ...msg, content: msg.content + chunk }));
     },
@@ -274,7 +456,7 @@ export async function sendMessage(rawText: string): Promise<void> {
     onSession: (sessionId) => {
       if (state.sessions[provider] !== sessionId) {
         updateState({ sessions: { ...state.sessions, [provider]: sessionId } });
-        void persistPrefs();
+        void persistTasks();
       }
     },
     onStatus: (status) => {
@@ -305,7 +487,7 @@ export async function sendMessage(rawText: string): Promise<void> {
         };
       });
       updateState({ running: false, status: "", messages, scrollNonce: state.scrollNonce + 1 });
-      void persistMessages();
+      void persistTasks();
     },
   });
 }
@@ -314,22 +496,11 @@ export async function initStore(): Promise<void> {
   if (initialized) return;
   initialized = true;
 
-  try {
-    const current = toTabContext(tabs.active());
-    updateState({ activeTab: current });
-  } catch {
-  }
-
-  tabs.activeChanged.on((tab) => {
-    updateState({ activeTab: toTabContext(tab) });
-  });
-
-  tabs.updated.on((tab) => {
-    const info = toTabContext(tab);
-    if (info && state.activeTab && info.id === state.activeTab.id) {
-      updateState({ activeTab: info });
-    }
-  });
+  refreshTabsSnapshot();
+  tabs.activeChanged.on(() => refreshTabsSnapshot());
+  tabs.opened.on(() => refreshTabsSnapshot());
+  tabs.updated.on(() => refreshTabsSnapshot());
+  tabs.closed.on(() => refreshTabsSnapshot());
 
   let shouldOpenDock = true;
   try {
@@ -344,25 +515,43 @@ export async function initStore(): Promise<void> {
       ) {
         state = { ...state, provider: savedProvider };
       }
+      if (typeof savedPrefs.model === "string") {
+        state = { ...state, model: savedPrefs.model };
+      }
       if (savedPrefs.mode === "agent" || savedPrefs.mode === "chat") {
         state = { ...state, mode: savedPrefs.mode };
       }
-      if (typeof savedPrefs.includeTabContext === "boolean") {
-        state = { ...state, includeTabContext: savedPrefs.includeTabContext };
+      if (typeof savedPrefs.autoAttachActiveTab === "boolean") {
+        state = { ...state, autoAttachActiveTab: savedPrefs.autoAttachActiveTab };
       }
       if (typeof savedPrefs.dockOpen === "boolean") {
         shouldOpenDock = savedPrefs.dockOpen;
       }
-      if (savedPrefs.sessions && typeof savedPrefs.sessions === "object") {
+      if (typeof savedPrefs.projectDir === "string") {
+        state = { ...state, projectDir: savedPrefs.projectDir };
+      }
+      if (Array.isArray(savedPrefs.recentProjects)) {
         state = {
           ...state,
-          sessions: savedPrefs.sessions as Partial<Record<ProviderId, string>>,
+          recentProjects: savedPrefs.recentProjects.filter((p): p is string => typeof p === "string"),
         };
       }
     }
-    const savedMessages = await storage.get(STORAGE_MESSAGES_KEY);
-    if (Array.isArray(savedMessages)) {
-      state = { ...state, messages: savedMessages as ChatMessage[] };
+    const savedTasksDoc = (await storage.get(STORAGE_TASKS_KEY)) as {
+      activeTaskId?: string;
+      tasks?: TaskThread[];
+    } | null;
+    if (savedTasksDoc && Array.isArray(savedTasksDoc.tasks) && savedTasksDoc.tasks.length > 0) {
+      const active =
+        savedTasksDoc.tasks.find((t) => t.id === savedTasksDoc.activeTaskId) ??
+        savedTasksDoc.tasks[0];
+      state = {
+        ...state,
+        tasks: savedTasksDoc.tasks,
+        activeTaskId: active.id,
+        messages: active.messages ?? [],
+        sessions: active.sessions ?? {},
+      };
     }
   } catch {
   }
@@ -377,4 +566,16 @@ export async function initStore(): Promise<void> {
   const available = detected.length > 0 ? detected : PROVIDERS.map((p) => p.id);
   const provider = available.includes(state.provider) ? state.provider : available[0];
   updateState({ available, provider, detecting: false });
+
+  if (available.includes("opencode")) {
+    const ocModels = await fetchOpenCodeModels();
+    if (ocModels.length > 0) {
+      updateState({
+        modelsByProvider: {
+          ...state.modelsByProvider,
+          opencode: ocModels,
+        },
+      });
+    }
+  }
 }
