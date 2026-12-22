@@ -1,0 +1,27 @@
+{
+  "manifest": 3,
+  "id": "ai-agent",
+  "name": "AI Agent",
+  "version": "1.0.0",
+  "description": "Chat with your local AI agents (Claude, Codex, Gemini, OpenCode) in a right dock with tab context. Press Cmd+E to toggle.",
+  "main": "src/main.ts",
+  "capabilities": {
+    "process": ["claude", "codex", "gemini", "opencode", "which"],
+    "tabs": true,
+    "browser": true,
+    "cdp": true,
+    "clipboard": true,
+    "shortcuts": true,
+    "chrome": true
+  },
+  "contributes": {
+    "commands": [
+      { "id": "ai-agent.toggle", "title": "Toggle AI Agent Panel" },
+      { "id": "ai-agent.new", "title": "New AI Chat" }
+    ],
+    "shortcuts": [
+      { "command": "ai-agent.toggle", "keys": "mod-e" },
+      { "command": "ai-agent.new", "keys": "mod-shift-l" }
+    ]
+  }
+}

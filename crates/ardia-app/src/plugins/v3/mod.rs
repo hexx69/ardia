@@ -1,6 +1,7 @@
 pub mod bridge;
 pub mod bridge_resources;
 pub mod bridge_shim;
+pub mod bundled_ai;
 pub mod capabilities;
 pub mod commands;
 pub mod contributions;

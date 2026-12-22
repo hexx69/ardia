@@ -249,6 +249,10 @@ impl Manager {
         {
             let _serial = self.lifecycle.lock();
             super::official::interrupted::repair(&self.config.data_dir, &self.official_root());
+            if !self.config.isolated && self.config.persist_grants {
+                let mut book = self.book.lock();
+                super::bundled_ai::ensure_installed(&self.config.data_dir, &mut book);
+            }
         }
         let started = Instant::now();
         self.start_journal_watch();
