@@ -13,6 +13,7 @@ import {
 import {
   PROVIDERS,
   defaultModelsMap,
+  type ActivePopover,
   type AgentMode,
   type ChatMessage,
   type PanelState,
@@ -31,6 +32,7 @@ type Listener = () => void;
 
 const listeners = new Set<Listener>();
 let dockHandle: number | null = null;
+let frameHandle: number | null = null;
 let activeRun: ActiveRun | null = null;
 let initialized = false;
 let copyResetTimer: number | null = null;
@@ -52,6 +54,7 @@ function createEmptyTask(): TaskThread {
 const initialTask = createEmptyTask();
 
 let state: PanelState = {
+  popover: "none",
   dockOpen: false,
   provider: "claude",
   model: "",
@@ -91,6 +94,10 @@ function updateState(patch: Partial<PanelState>): void {
 
 export function getState(): PanelState {
   return state;
+}
+
+export function setPopover(popover: ActivePopover): void {
+  if (state.popover !== popover) updateState({ popover });
 }
 
 export function subscribe(listener: Listener): () => void {
@@ -165,7 +172,7 @@ function syncActiveTaskInList(
 ): TaskThread[] {
   const firstUser = messages.find((m) => m.role === "user");
   const title = firstUser
-    ? firstUser.content.trim().slice(0, 42) || "New task"
+    ? firstUser.content.trim().replace(/\s+/g, " ").slice(0, 120) || "New task"
     : "New task";
   let found = false;
   const updated = state.tasks.map((task) => {
@@ -231,16 +238,23 @@ export async function openDock(): Promise<void> {
     edge: "right",
     view: "src/panel.tsx",
   });
+  frameHandle = await chrome.registerSlot({
+    slot: "dock.right",
+    mode: "wrap",
+    view: "src/frame.tsx",
+  });
   dockHandle = handle;
   updateState({ dockOpen: true });
   void persistPrefs();
 }
 
 export async function closeDock(): Promise<void> {
-  const handle = dockHandle;
+  const handles = [frameHandle, dockHandle];
+  frameHandle = null;
   dockHandle = null;
-  updateState({ dockOpen: false });
-  if (handle !== null) {
+  updateState({ dockOpen: false, popover: "none" });
+  for (const handle of handles) {
+    if (handle === null) continue;
     try {
       await chrome.unregister(handle);
     } catch {

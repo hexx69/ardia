@@ -54,6 +54,7 @@ export interface TaskThread {
 }
 
 export interface PanelState {
+  popover: ActivePopover;
   dockOpen: boolean;
   provider: ProviderId;
   model: string;
