@@ -1,5 +1,4 @@
 import * as chrome from "ardia/chrome";
-import * as shortcuts from "ardia/shortcuts";
 import { initStore, newChat, openDock, toggleDock } from "./store.ts";
 
 function handleCommand(command: string): void {
@@ -11,10 +10,6 @@ function handleCommand(command: string): void {
     void openDock().then(() => newChat());
   }
 }
-
-shortcuts.fired.on((event) => {
-  handleCommand(event.command);
-});
 
 chrome.command.on((event) => {
   handleCommand(event.command);

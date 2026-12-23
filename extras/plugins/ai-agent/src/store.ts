@@ -33,6 +33,8 @@ type Listener = () => void;
 const listeners = new Set<Listener>();
 let dockHandle: number | null = null;
 let frameHandle: number | null = null;
+let dockWanted = false;
+let dockSync: Promise<void> | null = null;
 let activeRun: ActiveRun | null = null;
 let initialized = false;
 let copyResetTimer: number | null = null;
@@ -225,50 +227,73 @@ async function persistPrefs(): Promise<void> {
   }
 }
 
-export async function openDock(): Promise<void> {
-  if (dockHandle !== null) {
-    if (!state.dockOpen) {
-      updateState({ dockOpen: true });
-    }
-    return;
+async function unregisterHandle(handle: number | null): Promise<void> {
+  if (handle === null) return;
+  try {
+    await chrome.unregister(handle);
+  } catch {
   }
-  const handle = await chrome.registerDock({
+}
+
+async function mountDock(): Promise<void> {
+  dockHandle = await chrome.registerDock({
     id: DOCK_ID,
     title: "AI",
     edge: "right",
     view: "src/panel.tsx",
   });
-  frameHandle = await chrome.registerSlot({
-    slot: "dock.right",
-    mode: "wrap",
-    view: "src/frame.tsx",
-  });
-  dockHandle = handle;
+  try {
+    frameHandle = await chrome.registerSlot({
+      slot: "dock.right",
+      mode: "wrap",
+      view: "src/frame.tsx",
+    });
+  } catch {
+    frameHandle = null;
+  }
   updateState({ dockOpen: true });
-  void persistPrefs();
 }
 
-export async function closeDock(): Promise<void> {
-  const handles = [frameHandle, dockHandle];
+async function unmountDock(): Promise<void> {
+  const frame = frameHandle;
+  const dock = dockHandle;
   frameHandle = null;
   dockHandle = null;
   updateState({ dockOpen: false, popover: "none" });
-  for (const handle of handles) {
-    if (handle === null) continue;
-    try {
-      await chrome.unregister(handle);
-    } catch {
-    }
-  }
-  void persistPrefs();
+  await unregisterHandle(frame);
+  await unregisterHandle(dock);
 }
 
-export async function toggleDock(): Promise<void> {
-  if (dockHandle !== null) {
-    await closeDock();
-  } else {
-    await openDock();
+async function syncDock(): Promise<void> {
+  try {
+    while (dockWanted !== (dockHandle !== null)) {
+      if (dockWanted) await mountDock();
+      else await unmountDock();
+      await persistPrefs();
+    }
+  } catch {
+    dockWanted = dockHandle !== null;
+  } finally {
+    dockSync = null;
   }
+}
+
+function setDockWanted(wanted: boolean): Promise<void> {
+  dockWanted = wanted;
+  dockSync ??= syncDock();
+  return dockSync;
+}
+
+export function openDock(): Promise<void> {
+  return setDockWanted(true);
+}
+
+export function closeDock(): Promise<void> {
+  return setDockWanted(false);
+}
+
+export function toggleDock(): Promise<void> {
+  return setDockWanted(!dockWanted);
 }
 
 export function selectProviderModel(provider: ProviderId, model: string): void {
